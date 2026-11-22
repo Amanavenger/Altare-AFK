@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const authPath = path.join(root, "auth.json");
-const startUrl = "https://console.altr.cc/wallet/afk";
+const startUrl = "https://console.altare.gg/billing/rewards/afk";
 const loginTimeoutMs = 3 * 60 * 1000;
 
 function isDirectRun() {
@@ -21,7 +21,7 @@ function isDirectRun() {
 }
 
 async function main() {
-  console.log("Opening Chromium to https://console.altr.cc/wallet/afk");
+  console.log(`Opening Chromium to ${startUrl}`);
   console.log("Log in if asked. You have 3 minutes.");
   console.log('Waiting until the AFK page is open and "Earning now" is visible.');
 
@@ -57,7 +57,7 @@ async function main() {
     const deadline = Date.now() + loginTimeoutMs;
     const remaining = () => Math.max(1_000, deadline - Date.now());
 
-    await page.waitForURL((url) => url.pathname.includes("/wallet/afk"), { timeout: remaining() });
+    await page.waitForURL((url) => url.pathname.includes("/billing/rewards/afk"), { timeout: remaining() });
     await page.getByText("Earning now", { exact: false }).first().waitFor({
       state: "visible",
       timeout: remaining(),

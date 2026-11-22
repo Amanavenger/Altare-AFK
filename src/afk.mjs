@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const authPath = path.join(root, "auth.json");
-const AFK_URL = "https://console.altr.cc/wallet/afk";
+const AFK_URL = "https://console.altare.gg/billing/rewards/afk";
 const POLL_MS = 3 * 60 * 1000;
 const HEARTBEAT_MS = 60 * 1000;
 const DEFAULT_MAX_RUN_MINUTES = 260;
@@ -112,7 +112,7 @@ function isLoginUrl(raw) {
     return false;
   }
   const host = url.hostname.toLowerCase();
-  const onAltare = host === "altr.cc" || host.endsWith(".altr.cc");
+  const onAltare = host === "altare.gg" || host.endsWith(".altare.gg");
   if (!onAltare) return true;
   return /login|sign-?in|\/auth(?:\/|$)/i.test(url.pathname);
 }
@@ -133,7 +133,7 @@ function parseEarnedToday(text) {
 function classify(snapshot) {
   if (isCapped(snapshot.text)) return "done";
   if (snapshot.text.includes("Earning now")) return "earning";
-  if (isLoginUrl(snapshot.url) || snapshot.passwordCount > 0 || !snapshot.url.includes("/wallet/afk")) {
+  if (isLoginUrl(snapshot.url) || snapshot.passwordCount > 0 || !snapshot.url.includes("/billing/rewards/afk")) {
     return "auth";
   }
   return "unknown";

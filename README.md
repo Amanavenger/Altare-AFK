@@ -1,6 +1,6 @@
 # Altare AFK
 
-Keeps an authenticated [Altare wallet AFK](https://console.altr.cc/wallet/afk) page open until the daily Bolt cap (`30 / 30`, or `0 bolts left to earn today`).
+Keeps an authenticated [Altare AFK](https://console.altare.gg/billing/rewards/afk) page open until the daily Bolt cap (`30 / 30`, or `0 bolts left to earn today`).
 
 GitHub Actions stops a job at 6 hours, and the cap takes about 8 hours 20 minutes. The workflow therefore runs twice per UTC day, for 260 minutes each (`timeout-minutes: 270`):
 
