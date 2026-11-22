@@ -1,0 +1,56 @@
+# Two UTC runs keep https://console.altr.cc/wallet/afk open until the daily Bolt cap.
+# Each job is capped under GitHub Actions' 6-hour limit.
+
+name: Altare AFK
+
+"on":
+  schedule:
+    - cron: "05 00 * * *"
+    - cron: "00 12 * * *"
+  workflow_dispatch:
+    inputs:
+      max_run_minutes:
+        description: "Minutes to keep the AFK page open"
+        required: false
+        default: "260"
+
+concurrency:
+  group: altare-afk
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  afk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
+      - name: Install Chromium
+        run: npx playwright install chromium --with-deps
+
+      - name: Run AFK session
+        env:
+          ALTARE_AUTH_STATE_B64: ${{ secrets.ALTARE_AUTH_STATE_B64 }}
+          MAX_RUN_MINUTES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.max_run_minutes || 260 }}
+        run: npm start

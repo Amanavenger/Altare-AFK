@@ -1,0 +1,17 @@
+{
+  "name": "altare-afk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Keep an authenticated Altare wallet AFK session open until the daily Bolt cap.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/afk.mjs",
+    "login": "node src/save-auth.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
