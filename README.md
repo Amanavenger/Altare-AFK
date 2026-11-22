@@ -20,7 +20,7 @@ GitHub Actions stops a job at 6 hours, and the cap takes about 8 hours 20 minute
    npx playwright install chromium
    ```
 
-2. **Save a session.** `npm run login` opens Chromium. Sign in if asked. When the AFK page shows `Earning now` (up to 3 minutes), it writes `auth.json` and prints `ALTARE_AUTH_STATE_B64`.
+2. **Save a session.** `npm run login` opens Chromium. Sign in if asked. When the AFK page shows `Earning now` (up to 3 minutes), it writes `auth.json` and `.env`, and prints `ALTARE_AUTH_STATE_B64`.
 
 3. **Add the GitHub secret.** In the repository: Settings → Secrets and variables → Actions → New repository secret. Name it `ALTARE_AUTH_STATE_B64` and paste the single line between the markers. Do not commit `auth.json` or `.env`.
 

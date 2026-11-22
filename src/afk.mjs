@@ -86,6 +86,30 @@ function decodeSecret(raw) {
   return parseStorageState(jsonText);
 }
 
+async function loadDotEnv() {
+  let text;
+  try {
+    text = await readFile(path.join(root, ".env"), "utf8");
+  } catch {
+    return;
+  }
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (!process.env[key]) process.env[key] = value;
+  }
+}
+
 async function loadAuthState() {
   const secret = process.env.ALTARE_AUTH_STATE_B64?.trim();
   if (secret) {
@@ -253,6 +277,7 @@ async function main() {
   });
 
   try {
+    await loadDotEnv();
     const maxRunMinutes = readMaxRunMinutes();
     const storageState = await loadAuthState();
     console.log(`Altare AFK starting. Max run ${maxRunMinutes} min. Checking every 3 min.`);

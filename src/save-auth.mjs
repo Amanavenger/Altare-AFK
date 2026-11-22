@@ -1,13 +1,31 @@
 import { chromium } from "playwright";
-import { chmod, readFile } from "node:fs/promises";
+import { chmod, readFile, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const authPath = path.join(root, "auth.json");
+const envPath = path.join(root, ".env");
 const startUrl = "https://console.altare.gg/billing/rewards/afk";
 const loginTimeoutMs = 3 * 60 * 1000;
+
+function isAltareHost(host) {
+  const name = String(host).toLowerCase().replace(/^\./, "");
+  return name === "altare.gg" || name.endsWith(".altare.gg");
+}
+
+export function altareStorageState(state) {
+  const cookies = (state.cookies ?? []).filter((cookie) => isAltareHost(cookie.domain));
+  const origins = (state.origins ?? []).filter((entry) => {
+    try {
+      return isAltareHost(new URL(entry.origin).hostname);
+    } catch {
+      return false;
+    }
+  });
+  return { cookies, origins };
+}
 
 function isDirectRun() {
   const entry = process.argv[1];
@@ -72,13 +90,18 @@ async function main() {
     } catch {
       throw new Error("Could not read the saved auth state.");
     }
-    const cookieCount = Array.isArray(state.cookies) ? state.cookies.length : 0;
+    state = altareStorageState(state);
+    const cookieCount = state.cookies.length;
     if (cookieCount === 0) {
-      throw new Error("Playwright saved no cookies. Finish login on the AFK page and run npm run login again.");
+      throw new Error("Playwright saved no Altare cookies. Finish login on the AFK page and run npm run login again.");
     }
+    await writeFile(authPath, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+    await chmod(authPath, 0o600);
 
     const b64 = Buffer.from(JSON.stringify(state)).toString("base64");
-    console.log(`\nSaved auth.json (${cookieCount} cookies). Do not commit this file.`);
+    await writeFile(envPath, `ALTARE_AUTH_STATE_B64=${b64}\n`, { mode: 0o600 });
+    await chmod(envPath, 0o600);
+    console.log(`\nSaved auth.json and .env (${cookieCount} Altare cookies). Do not commit either file.`);
     console.log("\nGitHub repository secret name: ALTARE_AUTH_STATE_B64");
     console.log("Paste the single line between the markers into Settings → Secrets and variables → Actions.\n");
     console.log("----- BEGIN ALTARE_AUTH_STATE_B64 -----");
