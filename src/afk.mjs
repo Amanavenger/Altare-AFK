@@ -1,24 +1,16 @@
-import { chromium } from "playwright";
-import { access, chmod, readFile, writeFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const authPath = path.join(root, "auth.json");
-const AFK_URL = "https://console.altare.gg/billing/rewards/afk";
-const POLL_MS = 3 * 60 * 1000;
-const HEARTBEAT_MS = 60 * 1000;
+const API_BASE = "https://console.altare.gg";
+const USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:145.0) Gecko/20100101 Firefox/145.0";
+const HEARTBEAT_SECONDS = 30;
+const STATUS_EVERY_BEATS = 10; // ~5 minutes
 const DEFAULT_MAX_RUN_MINUTES = 260;
-
-class AuthError extends Error {
-  constructor(url) {
-    super(
-      `Session expired or invalid: redirected to ${safeUrl(url)}. Run \`npm run login\` locally and update the ALTARE_AUTH_STATE_B64 GitHub secret.`,
-    );
-    this.name = "AuthError";
-  }
-}
 
 function isDirectRun() {
   const entry = process.argv[1];
@@ -32,58 +24,16 @@ function isDirectRun() {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function safeUrl(raw) {
-  try {
-    const url = new URL(raw);
-    return `${url.origin}${url.pathname}`;
-  } catch {
-    return "an unrecognized page";
-  }
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function readMaxRunMinutes() {
   const raw = process.env.MAX_RUN_MINUTES ?? String(DEFAULT_MAX_RUN_MINUTES);
   const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error(`MAX_RUN_MINUTES must be a positive number of minutes, got ${raw}.`);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`MAX_RUN_MINUTES must be 0 (run forever) or a positive number, got ${raw}.`);
   }
   return value;
-}
-
-function parseStorageState(jsonText) {
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    throw new Error(
-      "Auth state is not valid JSON. Paste the full ALTARE_AUTH_STATE_B64 value printed by `npm run login`.",
-    );
-  }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cookies)) {
-    throw new Error("Auth state is not a Playwright storageState file (missing cookies). Re-run `npm run login`.");
-  }
-  if (parsed.cookies.length === 0) {
-    throw new Error("Auth state has no cookies. Log in, wait for \"Earning now\", then run `npm run login` again.");
-  }
-  return `${JSON.stringify(parsed, null, 2)}\n`;
-}
-
-function decodeSecret(raw) {
-  let value = raw.trim();
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1).trim();
-  }
-  if (value.startsWith("{")) return parseStorageState(value);
-  const jsonText = Buffer.from(value.replace(/\s+/g, ""), "base64").toString("utf8");
-  return parseStorageState(jsonText);
 }
 
 async function loadDotEnv() {
@@ -110,244 +60,247 @@ async function loadDotEnv() {
   }
 }
 
-async function loadAuthState() {
-  const secret = process.env.ALTARE_AUTH_STATE_B64?.trim();
-  if (secret) {
-    await writeFile(authPath, decodeSecret(secret), { mode: 0o600 });
-    await chmod(authPath, 0o600);
-    return authPath;
+function parseStorageState(raw) {
+  let value = raw.trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"')) ||
+    (value.startsWith("'") && value.endsWith("'"))
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  const jsonText = value.startsWith("{")
+    ? value
+    : Buffer.from(value.replace(/\s+/g, ""), "base64").toString("utf8");
+  return JSON.parse(jsonText);
+}
+
+function extractCredentialsFromState(state) {
+  let token = "";
+  let tenantId = "";
+
+  for (const origin of state.origins ?? []) {
+    if (!String(origin.origin ?? "").includes("altare.gg")) continue;
+    for (const entry of origin.localStorage ?? []) {
+      const k = String(entry.name ?? "").toLowerCase();
+      if (k === "manhattan_token" && entry.value) token = entry.value.trim();
+      if (k === "altare_selected_tenant_id" && entry.value) tenantId = entry.value.trim();
+    }
+  }
+
+  if (!token) {
+    const sessionCookie = (state.cookies ?? []).find(
+      (c) => String(c.name ?? "").toLowerCase() === "altare_session" && c.value,
+    );
+    if (sessionCookie) token = sessionCookie.value.trim();
+  }
+
+  return { token, tenantId };
+}
+
+async function loadCredentials() {
+  const directToken = process.env.ALTARE_TOKEN?.trim();
+  const directTenant = process.env.ALTARE_TENANT_ID?.trim() ?? "";
+  if (directToken) return { token: directToken, tenantId: directTenant };
+
+  const b64 = process.env.ALTARE_AUTH_STATE_B64?.trim();
+  if (b64) {
+    const creds = extractCredentialsFromState(parseStorageState(b64));
+    if (!creds.token) {
+      throw new Error("Could not find manhattan_token or altare_session inside ALTARE_AUTH_STATE_B64.");
+    }
+    return creds;
+  }
+
+  await access(authPath);
+  const state = JSON.parse(await readFile(authPath, "utf8"));
+  const creds = extractCredentialsFromState(state);
+  if (!creds.token) {
+    throw new Error("Could not find manhattan_token or altare_session inside auth.json.");
+  }
+  return creds;
+}
+
+async function apiRequest(token, method, apiPath, body) {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "User-Agent": USER_AGENT,
+    Accept: "application/json",
+  };
+  let payload;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
   }
 
   try {
-    await access(authPath);
-  } catch {
-    throw new Error("Missing auth state. Set ALTARE_AUTH_STATE_B64 or run `npm run login` to create auth.json.");
+    const res = await fetch(`${API_BASE}${apiPath}`, {
+      method,
+      headers,
+      body: payload,
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text };
+  } catch (err) {
+    return {
+      status: 0,
+      json: null,
+      text: err instanceof Error ? err.message : String(err),
+    };
   }
-
-  parseStorageState(await readFile(authPath, "utf8"));
-  return authPath;
 }
 
-function isLoginUrl(raw) {
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return false;
+async function resolveTenantId(token) {
+  const res = await apiRequest(token, "GET", "/api/tenants");
+  if (res.status !== 200) {
+    const snippet = res.text.replace(/\s+/g, " ").slice(0, 180);
+    throw new Error(`Failed to resolve tenant via /api/tenants (HTTP ${res.status}): ${snippet}`);
   }
-  const host = url.hostname.toLowerCase();
-  const onAltare = host === "altare.gg" || host.endsWith(".altare.gg");
-  if (!onAltare) return true;
-  return /login|sign-?in|\/auth(?:\/|$)/i.test(url.pathname);
+  const firstId = res.json?.items?.[0]?.id;
+  if (!firstId) throw new Error("GET /api/tenants returned no tenant IDs.");
+  return firstId;
 }
 
-function isCapped(text) {
-  // Don't match the 0 inside "30 bolts left to earn today".
-  return /\b30\s*\/\s*30\b/.test(text) || /(?<!\d)0 bolts left to earn today/.test(text);
+function formatBolts(cents) {
+  return typeof cents === "number" ? (cents / 100).toFixed(2) : "?";
 }
 
-function parseEarnedToday(text) {
-  const labeled = text.match(/Earned today[^0-9]{0,40}(\d+(?:\.\d+)?)\s*\/\s*(\d+)/i);
-  if (labeled) return `${labeled[1]} / ${labeled[2]}`;
-  const generic = text.match(/(\d+(?:\.\d+)?)\s*\/\s*30\b/);
-  if (generic) return `${generic[1]} / 30`;
-  return "unparsed";
-}
-
-function classify(snapshot) {
-  if (isCapped(snapshot.text)) return "done";
-  if (snapshot.text.includes("Earning now")) return "earning";
-  if (isLoginUrl(snapshot.url) || snapshot.passwordCount > 0 || !snapshot.url.includes("/billing/rewards/afk")) {
-    return "auth";
-  }
-  return "unknown";
-}
-
-async function readPage(page) {
-  const url = page.url();
-  const [text, passwordCount] = await Promise.all([
-    page.locator("body").innerText({ timeout: 10_000 }).catch(() => ""),
-    page.locator('input[type="password"]:visible').count().catch(() => 0),
-  ]);
-  return { url, text, passwordCount };
-}
-
-async function settle(page) {
-  let snapshot = await readPage(page);
-  const deadline = Date.now() + 20_000;
-  while (classify(snapshot) === "unknown" && Date.now() < deadline) {
-    await sleep(1_000);
-    snapshot = await readPage(page);
-  }
-  return snapshot;
-}
-
-async function inspect(page, { reloadIfIdle }) {
-  let snapshot = await settle(page);
-  if (reloadIfIdle && classify(snapshot) === "unknown") {
-    console.log('"Earning now" is not visible. Reloading the AFK page.');
-    await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 });
-    snapshot = await settle(page);
-  }
-
-  if (snapshot.url.startsWith("chrome-error:") || snapshot.url === "about:blank") {
-    throw new Error(`The AFK page did not load (${safeUrl(snapshot.url)}).`);
-  }
-  const kind = classify(snapshot);
-  if (kind === "auth") throw new AuthError(snapshot.url);
-  return { kind, progress: parseEarnedToday(snapshot.text), url: snapshot.url };
-}
-
-function logSnapshot(started, snapshot) {
+function logLine(started, status, state) {
   const elapsedMin = ((Date.now() - started) / 60_000).toFixed(1);
   const stamp = new Date().toISOString();
-  const state = snapshot.kind === "done" ? "daily cap reached" : snapshot.kind === "earning" ? "earning" : "status unclear";
-  console.log(`[${stamp}] elapsed ${elapsedMin} min | Earned today ${snapshot.progress} | ${state}`);
-}
-
-async function heartbeat(page) {
-  await page.bringToFront();
-  const box = page.viewportSize() ?? { width: 1280, height: 800 };
-  const x = Math.floor(20 + Math.random() * Math.max(1, box.width - 40));
-  const y = Math.floor(20 + Math.random() * Math.max(1, box.height - 40));
-  await page.mouse.move(x, y);
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event("focus"));
-    document.dispatchEvent(new Event("visibilitychange"));
-    document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 24, clientY: 24 }));
-  });
-}
-
-async function sleepWhileRunning(page, ms, shouldStop) {
-  const end = Date.now() + ms;
-  while (!shouldStop() && Date.now() < end) {
-    const slice = Math.min(HEARTBEAT_MS, end - Date.now());
-    await sleep(slice);
-    if (shouldStop() || Date.now() >= end) break;
-    try {
-      await heartbeat(page);
-    } catch (err) {
-      console.error(`Heartbeat failed: ${err instanceof Error ? err.message : err}`);
-    }
-  }
-}
-
-async function gotoAfk(page) {
-  let lastError;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      await page.goto(AFK_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
-      return;
-    } catch (err) {
-      lastError = err;
-      console.error(`Navigation attempt ${attempt}/3 failed: ${err instanceof Error ? err.message : err}`);
-      if (attempt < 3) await sleep(3_000);
-    }
-  }
-  throw lastError;
+  const afk = status?.afk ?? {};
+  const ratio = `${formatBolts(afk.earnedTodayCents)} / ${formatBolts(afk.dailyCapCents)}`;
+  const rate =
+    typeof afk.estimatedPerMinuteCents === "number"
+      ? ` | rate ${formatBolts(afk.estimatedPerMinuteCents)}/min`
+      : "";
+  console.log(`[${stamp}] elapsed ${elapsedMin} min | Earned today ${ratio}${rate} | ${state}`);
 }
 
 async function main() {
-  let browser;
-  let finished = false;
   let stop = false;
-
-  const closeBrowser = async () => {
-    if (!browser) return;
-    const current = browser;
-    browser = undefined;
-    await current.close().catch(() => {});
-  };
-
-  const finish = async (code) => {
-    if (finished) return;
-    finished = true;
-    stop = true;
-    await closeBrowser();
-    process.exit(code);
-  };
-
   process.on("SIGINT", () => {
-    console.log("SIGINT received. Closing the browser.");
-    void finish(0);
+    console.log("SIGINT received. Stopping.");
+    stop = true;
   });
   process.on("SIGTERM", () => {
-    console.log("SIGTERM received. Closing the browser.");
-    void finish(0);
+    console.log("SIGTERM received. Stopping.");
+    stop = true;
   });
 
-  try {
-    await loadDotEnv();
-    const maxRunMinutes = readMaxRunMinutes();
-    const storageState = await loadAuthState();
-    console.log(`Altare AFK starting. Max run ${maxRunMinutes} min. Checking every 3 min.`);
+  await loadDotEnv();
+  const maxRunMinutes = readMaxRunMinutes();
+  const autoClaim = process.env.AUTO_CLAIM_DAILY === "true";
 
-    browser = await chromium.launch({
-      headless: true,
-      args: [
-        "--disable-background-timer-throttling",
-        "--disable-renderer-backgrounding",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-dev-shm-usage",
-      ],
-    });
+  const creds = await loadCredentials();
+  const tenantId = creds.tenantId || (await resolveTenantId(creds.token));
+  const rewardsBase = `/api/tenants/${tenantId}/rewards`;
 
-    const context = await browser.newContext({
-      storageState,
-      viewport: { width: 1280, height: 800 },
-      locale: "en-US",
-      timezoneId: "UTC",
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(30_000);
-    page.setDefaultNavigationTimeout(60_000);
+  const started = Date.now();
+  const deadline = maxRunMinutes === 0 ? Infinity : started + maxRunMinutes * 60_000;
+  console.log(
+    `Altare AFK (API mode) starting. Max run ${maxRunMinutes === 0 ? "unlimited" : `${maxRunMinutes} min`}.`,
+  );
 
-    await gotoAfk(page);
+  let rewardStatus = null;
 
-    const started = Date.now();
-    const deadline = started + maxRunMinutes * 60_000;
+  async function refreshStatus() {
+    const res = await apiRequest(creds.token, "GET", rewardsBase);
+    if (res.status === 200 && res.json) {
+      rewardStatus = res.json;
+    }
+    return res;
+  }
 
-    const pollOnce = async (reloadIfIdle) => {
-      const snapshot = await inspect(page, { reloadIfIdle });
-      logSnapshot(started, snapshot);
-      if (snapshot.kind === "done") {
+  await refreshStatus();
+  let beats = 0;
+  let backoffSeconds = 5;
+
+  while (!stop && Date.now() < deadline) {
+    const afk = rewardStatus?.afk;
+    const isCapped =
+      typeof afk?.dailyCapCents === "number" &&
+      afk.dailyCapCents > 0 &&
+      typeof afk?.earnedTodayCents === "number" &&
+      afk.earnedTodayCents >= afk.dailyCapCents;
+
+    if (isCapped) {
+      await apiRequest(creds.token, "POST", `${rewardsBase}/afk/stop`);
+      logLine(started, rewardStatus, "daily cap reached");
+      if (maxRunMinutes > 0) {
         console.log("Daily Bolt cap reached. Exiting.");
-        await finish(0);
+        return;
       }
-    };
-
-    while (!stop && Date.now() < deadline) {
-      try {
-        await pollOnce(true);
-      } catch (err) {
-        if (stop || err instanceof AuthError) throw err;
-        console.error(`Check failed: ${err instanceof Error ? err.message : err}. Opening the AFK page again.`);
-        try {
-          await gotoAfk(page);
-          await pollOnce(false);
-        } catch (reopenErr) {
-          if (stop || reopenErr instanceof AuthError) throw reopenErr;
-          console.error(`Reopen failed: ${reopenErr instanceof Error ? reopenErr.message : reopenErr}`);
-        }
-      }
-
-      const remaining = deadline - Date.now();
-      if (stop || remaining <= 0) break;
-      await sleepWhileRunning(page, Math.min(POLL_MS, remaining), () => stop);
+      // Unlimited mode (VM): re-check every 10 min for the next UTC day reset
+      await sleep(10 * 60_000);
+      await refreshStatus();
+      continue;
     }
 
-    if (!stop) {
-      console.log(`Reached MAX_RUN_MINUTES (${maxRunMinutes}). Exiting so a later run can finish today's cap.`);
-      await finish(0);
+    const hb = await apiRequest(creds.token, "POST", `${rewardsBase}/afk/heartbeat`);
+    let delaySeconds = HEARTBEAT_SECONDS;
+
+    if (hb.status === 200 || hb.status === 409) {
+      beats += 1;
+      backoffSeconds = 5;
+      if (beats === 1 || beats % STATUS_EVERY_BEATS === 0) {
+        await refreshStatus();
+        logLine(started, rewardStatus, hb.status === 409 ? "earning (existing session)" : "earning");
+      }
+    } else if (hb.status === 400 || hb.status === 404) {
+      const startRes = await apiRequest(creds.token, "POST", `${rewardsBase}/afk/start`, {});
+      if (startRes.status === 200 || startRes.status === 409) {
+        beats += 1;
+        backoffSeconds = 5;
+        await refreshStatus();
+        logLine(started, rewardStatus, "session started");
+      } else {
+        const snippet = startRes.text.replace(/\s+/g, " ").slice(0, 180);
+        console.error(`AFK start failed (HTTP ${startRes.status}): ${snippet}`);
+        delaySeconds = backoffSeconds;
+        backoffSeconds = Math.min(backoffSeconds * 2, 300);
+      }
+    } else if (hb.status === 401 || hb.status === 403) {
+      const apiCode = hb.json?.code;
+      const snippet = hb.text.replace(/\s+/g, " ").slice(0, 200);
+      if (apiCode) {
+        console.error(`Account restricted (${apiCode}): ${snippet}`);
+        delaySeconds = 300;
+      } else {
+        throw new Error(`Auth or Cloudflare blocked (HTTP ${hb.status}): ${snippet}`);
+      }
+    } else {
+      const snippet = hb.text.replace(/\s+/g, " ").slice(0, 180);
+      console.error(`Heartbeat retry (HTTP ${hb.status}): ${snippet}`);
+      delaySeconds = backoffSeconds;
+      backoffSeconds = Math.min(backoffSeconds * 2, 300);
     }
-  } catch (err) {
-    if (finished) return;
-    if (err instanceof AuthError) console.error(err.message);
-    else console.error(err instanceof Error ? err.stack ?? err.message : err);
-    await finish(1);
+
+    if (autoClaim && rewardStatus?.daily?.canClaim && beats > 0 && beats % 20 === 0) {
+      const claimRes = await apiRequest(creds.token, "POST", `${rewardsBase}/claim`);
+      console.log(`Auto-claim daily reward: HTTP ${claimRes.status}`);
+      await refreshStatus();
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (stop || remainingMs <= 0) break;
+    await sleep(Math.min(delaySeconds * 1_000, remainingMs));
+  }
+
+  if (!stop && maxRunMinutes > 0) {
+    console.log(`Reached MAX_RUN_MINUTES (${maxRunMinutes}). Exiting so a later run can finish today's cap.`);
   }
 }
 
 if (isDirectRun()) {
-  await main();
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
 }
